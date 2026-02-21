@@ -195,6 +195,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var windowKeyObserver: NSObjectProtocol?
     private var shortcutMonitor: Any?
     private var shortcutDefaultsObserver: NSObjectProtocol?
+    let multichordState = MultichordState()
+    private lazy var chordIndicatorPanel = ChordIndicatorPanel()
     private var splitButtonTooltipRefreshScheduled = false
     private var ghosttyConfigObserver: NSObjectProtocol?
     private var ghosttyGotoSplitLeftShortcut: StoredShortcut?
@@ -346,6 +348,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         installBrowserAddressBarFocusObservers()
         installShortcutMonitor()
         installShortcutDefaultsObserver()
+        multichordState.rebuildChordTable()
+        multichordState.onPhaseChanged = { [weak self] in
+            guard let self else { return }
+            if let text = self.multichordState.pendingDisplayText {
+                self.chordIndicatorPanel.show(text: text, relativeTo: NSApp.keyWindow)
+            } else {
+                self.chordIndicatorPanel.dismiss()
+            }
+        }
         NSApp.servicesProvider = self
 #if DEBUG
         UpdateTestSupport.applyIfNeeded(to: updateController.viewModel)
@@ -1498,6 +1509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             queue: .main
         ) { [weak self] _ in
             self?.scheduleSplitButtonTooltipRefreshAcrossWorkspaces()
+            self?.multichordState.rebuildChordTable()
         }
     }
 
@@ -1763,6 +1775,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return false
         }
 
+        // Multichord handling — must run before single-shortcut matching so chord
+        // leaders are consumed rather than triggering their single-key action.
+        switch multichordState.handleKeyDown(event) {
+        case .consumed:
+            return true
+        case .matched(let action):
+            executeChordAction(action)
+            return true
+        case .reset:
+            break // Fall through to single-shortcut matching.
+        case .passthrough:
+            break
+        }
+
         // Primary UI shortcuts
         if matchShortcut(event: event, shortcut: KeyboardShortcutSettings.shortcut(for: .toggleSidebar)) {
             sidebarState?.toggle()
@@ -2026,6 +2052,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
 
         return false
+    }
+
+    /// Execute the action that a completed multichord sequence resolved to.
+    /// Mirrors the action dispatch in `handleCustomShortcut` above.
+    private func executeChordAction(_ action: KeyboardShortcutSettings.Action) {
+        switch action {
+        case .toggleSidebar:
+            sidebarState?.toggle()
+        case .newTab:
+            if tabManager == nil || mainWindowContexts.isEmpty {
+                openNewMainWindow(nil)
+            } else {
+                tabManager?.addTab()
+            }
+        case .newWindow:
+            openNewMainWindow(nil)
+        case .showNotifications:
+            toggleNotificationsPopover(animated: false, anchorView: fullscreenControlsViewModel?.notificationsAnchorView)
+        case .jumpToUnread:
+            jumpToLatestUnread()
+        case .triggerFlash:
+            tabManager?.triggerFocusFlash()
+        case .nextSurface:
+            tabManager?.selectNextSurface()
+        case .prevSurface:
+            tabManager?.selectPreviousSurface()
+        case .nextSidebarTab:
+            tabManager?.selectNextTab()
+        case .prevSidebarTab:
+            tabManager?.selectPreviousTab()
+        case .newSurface:
+            tabManager?.newSurface()
+        case .focusLeft:
+            tabManager?.movePaneFocus(direction: .left)
+        case .focusRight:
+            tabManager?.movePaneFocus(direction: .right)
+        case .focusUp:
+            tabManager?.movePaneFocus(direction: .up)
+        case .focusDown:
+            tabManager?.movePaneFocus(direction: .down)
+        case .splitRight:
+            _ = performSplitShortcut(direction: .right)
+        case .splitDown:
+            _ = performSplitShortcut(direction: .down)
+        case .splitBrowserRight:
+            _ = performBrowserSplitShortcut(direction: .right)
+        case .splitBrowserDown:
+            _ = performBrowserSplitShortcut(direction: .down)
+        case .openBrowser:
+            if let panelId = tabManager?.openBrowser(insertAtEnd: true) {
+                focusBrowserAddressBar(panelId: panelId)
+            }
+        case .toggleBrowserDeveloperTools:
+            if !(tabManager?.toggleDeveloperToolsFocusedBrowser() ?? false) { NSSound.beep() }
+        case .showBrowserJavaScriptConsole:
+            if !(tabManager?.showJavaScriptConsoleFocusedBrowser() ?? false) { NSSound.beep() }
+        }
     }
 
     @discardableResult

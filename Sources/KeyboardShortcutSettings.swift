@@ -142,20 +142,44 @@ enum KeyboardShortcutSettings {
         }
 
         func tooltip(_ base: String) -> String {
-            "\(base) (\(KeyboardShortcutSettings.shortcut(for: self).displayString))"
+            "\(base) (\(KeyboardShortcutSettings.binding(for: self).displayString))"
         }
     }
 
-    static func shortcut(for action: Action) -> StoredShortcut {
-        guard let data = UserDefaults.standard.data(forKey: action.defaultsKey),
-              let shortcut = try? JSONDecoder().decode(StoredShortcut.self, from: data) else {
-            return action.defaultShortcut
+    /// Returns the full binding (single or chord) for an action.
+    static func binding(for action: Action) -> ShortcutBinding {
+        guard let data = UserDefaults.standard.data(forKey: action.defaultsKey) else {
+            return .single(action.defaultShortcut)
         }
-        return shortcut
+        // Try ShortcutBinding first (new format), fall back to legacy StoredShortcut.
+        if let binding = try? JSONDecoder().decode(ShortcutBinding.self, from: data) {
+            return binding
+        }
+        if let shortcut = try? JSONDecoder().decode(StoredShortcut.self, from: data) {
+            return .single(shortcut)
+        }
+        return .single(action.defaultShortcut)
+    }
+
+    /// Returns the single-key shortcut for an action (legacy convenience).
+    /// If the action is bound to a chord, returns a sentinel that never matches
+    /// any real key event so the chord path handles it instead.
+    static func shortcut(for action: Action) -> StoredShortcut {
+        switch binding(for: action) {
+        case .single(let shortcut):
+            return shortcut
+        case .chord:
+            // Unmatchable sentinel: empty key + no modifiers.
+            return StoredShortcut(key: "", command: false, shift: false, option: false, control: false)
+        }
     }
 
     static func setShortcut(_ shortcut: StoredShortcut, for action: Action) {
-        if let data = try? JSONEncoder().encode(shortcut) {
+        setBinding(.single(shortcut), for: action)
+    }
+
+    static func setBinding(_ binding: ShortcutBinding, for action: Action) {
+        if let data = try? JSONEncoder().encode(binding) {
             UserDefaults.standard.set(data, forKey: action.defaultsKey)
         }
     }
@@ -302,7 +326,85 @@ struct StoredShortcut: Codable, Equatable {
     }
 }
 
-/// View for recording a keyboard shortcut
+/// A keyboard shortcut binding: either a single key combo or a multi-key chord sequence.
+enum ShortcutBinding: Equatable {
+    case single(StoredShortcut)
+    case chord([StoredShortcut]) // 2 or 3 steps: [leader, key1] or [leader, key1, key2]
+
+    var displayString: String {
+        switch self {
+        case .single(let shortcut):
+            return shortcut.displayString
+        case .chord(let steps):
+            return steps.map(\.displayString).joined(separator: " ")
+        }
+    }
+
+    var isSingle: Bool {
+        if case .single = self { return true }
+        return false
+    }
+
+    var isChord: Bool {
+        if case .chord = self { return true }
+        return false
+    }
+
+    var steps: [StoredShortcut] {
+        switch self {
+        case .single(let s): return [s]
+        case .chord(let steps): return steps
+        }
+    }
+}
+
+extension ShortcutBinding: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case type, shortcut, steps
+    }
+
+    init(from decoder: Decoder) throws {
+        // Try new discriminated format first.
+        if let container = try? decoder.container(keyedBy: CodingKeys.self),
+           let type = try? container.decode(String.self, forKey: .type) {
+            switch type {
+            case "chord":
+                let steps = try container.decode([StoredShortcut].self, forKey: .steps)
+                guard steps.count >= 2 else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .steps, in: container,
+                        debugDescription: "Chord must have at least 2 steps"
+                    )
+                }
+                self = .chord(steps)
+                return
+            case "single":
+                let shortcut = try container.decode(StoredShortcut.self, forKey: .shortcut)
+                self = .single(shortcut)
+                return
+            default:
+                break
+            }
+        }
+        // Fall back to legacy StoredShortcut format (backward compatibility).
+        let shortcut = try StoredShortcut(from: decoder)
+        self = .single(shortcut)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .single(let shortcut):
+            try container.encode("single", forKey: .type)
+            try container.encode(shortcut, forKey: .shortcut)
+        case .chord(let steps):
+            try container.encode("chord", forKey: .type)
+            try container.encode(steps, forKey: .steps)
+        }
+    }
+}
+
+/// View for recording a keyboard shortcut (single key only, legacy).
 struct KeyboardShortcutRecorder: View {
     let label: String
     @Binding var shortcut: StoredShortcut
@@ -316,6 +418,24 @@ struct KeyboardShortcutRecorder: View {
 
             ShortcutRecorderButton(shortcut: $shortcut, isRecording: $isRecording)
                 .frame(width: 120)
+        }
+    }
+}
+
+/// View for recording a shortcut binding (single or multichord).
+struct BindingRecorderView: View {
+    let label: String
+    @Binding var binding: ShortcutBinding
+    @State private var isRecording = false
+
+    var body: some View {
+        HStack {
+            Text(label)
+
+            Spacer()
+
+            BindingRecorderButton(binding: $binding, isRecording: $isRecording)
+                .frame(minWidth: 120)
         }
     }
 }
@@ -339,6 +459,29 @@ private struct ShortcutRecorderButton: NSViewRepresentable {
 
     func updateNSView(_ nsView: ShortcutRecorderNSButton, context: Context) {
         nsView.shortcut = shortcut
+        nsView.updateTitle()
+    }
+}
+
+private struct BindingRecorderButton: NSViewRepresentable {
+    @Binding var binding: ShortcutBinding
+    @Binding var isRecording: Bool
+
+    func makeNSView(context: Context) -> BindingRecorderNSButton {
+        let button = BindingRecorderNSButton()
+        button.binding = binding
+        button.onBindingRecorded = { newBinding in
+            binding = newBinding
+            isRecording = false
+        }
+        button.onRecordingChanged = { recording in
+            isRecording = recording
+        }
+        return button
+    }
+
+    func updateNSView(_ nsView: BindingRecorderNSButton, context: Context) {
+        nsView.binding = binding
         nsView.updateTitle()
     }
 }
@@ -432,6 +575,155 @@ private class ShortcutRecorderNSButton: NSButton {
 
     @objc private func windowResigned() {
         stopRecording()
+    }
+
+    deinit {
+        stopRecording()
+    }
+}
+
+/// NSButton that records multichord bindings (single or 2–3 step chords).
+/// First key press starts recording. If the user presses another modified key
+/// within a short window, it records as a chord. Otherwise finalizes as single.
+private class BindingRecorderNSButton: NSButton {
+    var binding: ShortcutBinding = .single(KeyboardShortcutSettings.showNotificationsDefault)
+    var onBindingRecorded: ((ShortcutBinding) -> Void)?
+    var onRecordingChanged: ((Bool) -> Void)?
+    private var isRecording = false
+    private var eventMonitor: Any?
+    private var recordedSteps: [StoredShortcut] = []
+    private var chordTimer: Timer?
+
+    /// How long to wait for the next chord key before finalizing.
+    private let chordTimeout: TimeInterval = 1.5
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        bezelStyle = .rounded
+        setButtonType(.momentaryPushIn)
+        target = self
+        action = #selector(buttonClicked)
+        updateTitle()
+    }
+
+    func updateTitle() {
+        if isRecording {
+            if recordedSteps.isEmpty {
+                title = "Press shortcut…"
+            } else {
+                let prefix = recordedSteps.map(\.displayString).joined(separator: " ")
+                title = "\(prefix) …"
+            }
+        } else {
+            title = binding.displayString
+        }
+    }
+
+    @objc private func buttonClicked() {
+        if isRecording {
+            stopRecording()
+        } else {
+            startRecording()
+        }
+    }
+
+    private func startRecording() {
+        isRecording = true
+        recordedSteps = []
+        onRecordingChanged?(true)
+        updateTitle()
+
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self else { return event }
+
+            if event.keyCode == 53 { // Escape
+                self.stopRecording()
+                return nil
+            }
+
+            guard let step = StoredShortcut.from(event: event) else {
+                return nil // Consume unsupported keys
+            }
+
+            self.chordTimer?.invalidate()
+            self.recordedSteps.append(step)
+            self.updateTitle()
+
+            if self.recordedSteps.count >= 3 {
+                // Max 3 steps — finalize immediately.
+                self.finalizeRecording()
+            } else {
+                // Wait for next chord key or timeout.
+                self.chordTimer = Timer.scheduledTimer(
+                    withTimeInterval: self.chordTimeout, repeats: false
+                ) { [weak self] _ in
+                    self?.finalizeRecording()
+                }
+            }
+
+            return nil
+        }
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(windowResigned),
+            name: NSWindow.didResignKeyNotification,
+            object: window
+        )
+    }
+
+    private func finalizeRecording() {
+        chordTimer?.invalidate()
+        chordTimer = nil
+
+        guard !recordedSteps.isEmpty else {
+            stopRecording()
+            return
+        }
+
+        let newBinding: ShortcutBinding
+        if recordedSteps.count == 1 {
+            newBinding = .single(recordedSteps[0])
+        } else {
+            newBinding = .chord(recordedSteps)
+        }
+
+        binding = newBinding
+        onBindingRecorded?(newBinding)
+        stopRecording()
+    }
+
+    private func stopRecording() {
+        chordTimer?.invalidate()
+        chordTimer = nil
+        isRecording = false
+        recordedSteps = []
+        onRecordingChanged?(false)
+        updateTitle()
+
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
+        }
+
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+    }
+
+    @objc private func windowResigned() {
+        if !recordedSteps.isEmpty {
+            finalizeRecording()
+        } else {
+            stopRecording()
+        }
     }
 
     deinit {
