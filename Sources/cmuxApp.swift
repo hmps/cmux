@@ -3054,22 +3054,22 @@ private struct SettingsCardNote: View {
 
 private struct ShortcutSettingRow: View {
     let action: KeyboardShortcutSettings.Action
-    @State private var shortcut: StoredShortcut
+    @State private var binding: ShortcutBinding
 
     init(action: KeyboardShortcutSettings.Action) {
         self.action = action
-        _shortcut = State(initialValue: KeyboardShortcutSettings.shortcut(for: action))
+        _binding = State(initialValue: KeyboardShortcutSettings.binding(for: action))
     }
 
     var body: some View {
-        KeyboardShortcutRecorder(label: action.label, shortcut: $shortcut)
-            .onChange(of: shortcut) { newValue in
-                KeyboardShortcutSettings.setShortcut(newValue, for: action)
+        BindingRecorderView(label: action.label, binding: $binding)
+            .onChange(of: binding) { newValue in
+                KeyboardShortcutSettings.setBinding(newValue, for: action)
             }
             .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
-                let latest = KeyboardShortcutSettings.shortcut(for: action)
-                if latest != shortcut {
-                    shortcut = latest
+                let latest = KeyboardShortcutSettings.binding(for: action)
+                if latest != binding {
+                    binding = latest
                 }
             }
     }
