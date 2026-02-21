@@ -141,23 +141,40 @@ enum KeyboardShortcutSettings {
             }
         }
 
-        func tooltip(_ base: String) -> String {
-            "\(base) (\(KeyboardShortcutSettings.shortcut(for: self).displayString))"
+        var defaultSequence: StoredShortcutSequence {
+            StoredShortcutSequence(strokes: [defaultShortcut])
         }
+
+        func tooltip(_ base: String) -> String {
+            "\(base) (\(KeyboardShortcutSettings.sequence(for: self).displayString))"
+        }
+    }
+
+    static func sequence(for action: Action) -> StoredShortcutSequence {
+        guard let data = UserDefaults.standard.data(forKey: action.defaultsKey) else {
+            return action.defaultSequence
+        }
+        if let sequence = try? JSONDecoder().decode(StoredShortcutSequence.self, from: data) {
+            return sequence
+        }
+        if let shortcut = try? JSONDecoder().decode(StoredShortcut.self, from: data) {
+            return StoredShortcutSequence(strokes: [shortcut])
+        }
+        return action.defaultSequence
     }
 
     static func shortcut(for action: Action) -> StoredShortcut {
-        guard let data = UserDefaults.standard.data(forKey: action.defaultsKey),
-              let shortcut = try? JSONDecoder().decode(StoredShortcut.self, from: data) else {
-            return action.defaultShortcut
+        sequence(for: action).primaryShortcut
+    }
+
+    static func setSequence(_ sequence: StoredShortcutSequence, for action: Action) {
+        if let data = try? JSONEncoder().encode(sequence) {
+            UserDefaults.standard.set(data, forKey: action.defaultsKey)
         }
-        return shortcut
     }
 
     static func setShortcut(_ shortcut: StoredShortcut, for action: Action) {
-        if let data = try? JSONEncoder().encode(shortcut) {
-            UserDefaults.standard.set(data, forKey: action.defaultsKey)
-        }
+        setSequence(StoredShortcutSequence(strokes: [shortcut]), for: action)
     }
 
     static func resetShortcut(for action: Action) {
@@ -208,6 +225,23 @@ enum KeyboardShortcutSettings {
     static func openBrowserShortcut() -> StoredShortcut { shortcut(for: .openBrowser) }
     static func toggleBrowserDeveloperToolsShortcut() -> StoredShortcut { shortcut(for: .toggleBrowserDeveloperTools) }
     static func showBrowserJavaScriptConsoleShortcut() -> StoredShortcut { shortcut(for: .showBrowserJavaScriptConsole) }
+}
+
+struct StoredShortcutSequence: Codable, Equatable {
+    var strokes: [StoredShortcut]
+
+    init(strokes: [StoredShortcut]) {
+        let limited = Array(strokes.prefix(3))
+        self.strokes = limited.isEmpty ? [KeyboardShortcutSettings.showNotificationsDefault] : limited
+    }
+
+    var primaryShortcut: StoredShortcut {
+        strokes.first ?? KeyboardShortcutSettings.showNotificationsDefault
+    }
+
+    var displayString: String {
+        strokes.map(\.displayString).joined(separator: " ")
+    }
 }
 
 /// A keyboard shortcut that can be stored in UserDefaults
@@ -305,7 +339,7 @@ struct StoredShortcut: Codable, Equatable {
 /// View for recording a keyboard shortcut
 struct KeyboardShortcutRecorder: View {
     let label: String
-    @Binding var shortcut: StoredShortcut
+    @Binding var sequence: StoredShortcutSequence
     @State private var isRecording = false
 
     var body: some View {
@@ -314,21 +348,21 @@ struct KeyboardShortcutRecorder: View {
 
             Spacer()
 
-            ShortcutRecorderButton(shortcut: $shortcut, isRecording: $isRecording)
-                .frame(width: 120)
+            ShortcutRecorderButton(sequence: $sequence, isRecording: $isRecording)
+                .frame(width: 200)
         }
     }
 }
 
 private struct ShortcutRecorderButton: NSViewRepresentable {
-    @Binding var shortcut: StoredShortcut
+    @Binding var sequence: StoredShortcutSequence
     @Binding var isRecording: Bool
 
     func makeNSView(context: Context) -> ShortcutRecorderNSButton {
         let button = ShortcutRecorderNSButton()
-        button.shortcut = shortcut
-        button.onShortcutRecorded = { newShortcut in
-            shortcut = newShortcut
+        button.sequence = sequence
+        button.onSequenceRecorded = { newSequence in
+            sequence = newSequence
             isRecording = false
         }
         button.onRecordingChanged = { recording in
@@ -338,17 +372,19 @@ private struct ShortcutRecorderButton: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: ShortcutRecorderNSButton, context: Context) {
-        nsView.shortcut = shortcut
+        nsView.sequence = sequence
         nsView.updateTitle()
     }
 }
 
 private class ShortcutRecorderNSButton: NSButton {
-    var shortcut: StoredShortcut = KeyboardShortcutSettings.showNotificationsDefault
-    var onShortcutRecorded: ((StoredShortcut) -> Void)?
+    var sequence: StoredShortcutSequence = StoredShortcutSequence(strokes: [KeyboardShortcutSettings.showNotificationsDefault])
+    var onSequenceRecorded: ((StoredShortcutSequence) -> Void)?
     var onRecordingChanged: ((Bool) -> Void)?
     private var isRecording = false
     private var eventMonitor: Any?
+    private var pendingStrokes: [StoredShortcut] = []
+    private var finishRecordingWorkItem: DispatchWorkItem?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -370,9 +406,13 @@ private class ShortcutRecorderNSButton: NSButton {
 
     func updateTitle() {
         if isRecording {
-            title = "Press shortcut…"
+            if pendingStrokes.isEmpty {
+                title = "Press shortcut…"
+            } else {
+                title = "\(pendingStrokes.map(\.displayString).joined(separator: " ")) …"
+            }
         } else {
-            title = shortcut.displayString
+            title = sequence.displayString
         }
     }
 
@@ -386,6 +426,8 @@ private class ShortcutRecorderNSButton: NSButton {
 
     private func startRecording() {
         isRecording = true
+        pendingStrokes = []
+        finishRecordingWorkItem?.cancel()
         onRecordingChanged?(true)
         updateTitle()
 
@@ -398,9 +440,13 @@ private class ShortcutRecorderNSButton: NSButton {
             }
 
             if let newShortcut = StoredShortcut.from(event: event) {
-                self.shortcut = newShortcut
-                self.onShortcutRecorded?(newShortcut)
-                self.stopRecording()
+                self.pendingStrokes.append(newShortcut)
+                self.pendingStrokes = Array(self.pendingStrokes.prefix(3))
+                self.updateTitle()
+                self.scheduleFinishRecording()
+                if self.pendingStrokes.count == 3 {
+                    self.finishRecordingNow()
+                }
                 return nil
             }
 
@@ -417,8 +463,31 @@ private class ShortcutRecorderNSButton: NSButton {
         )
     }
 
+    private func scheduleFinishRecording() {
+        finishRecordingWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.finishRecordingNow()
+        }
+        finishRecordingWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: workItem)
+    }
+
+    private func finishRecordingNow() {
+        guard !pendingStrokes.isEmpty else {
+            stopRecording()
+            return
+        }
+        let newSequence = StoredShortcutSequence(strokes: pendingStrokes)
+        sequence = newSequence
+        onSequenceRecorded?(newSequence)
+        stopRecording()
+    }
+
     private func stopRecording() {
         isRecording = false
+        pendingStrokes = []
+        finishRecordingWorkItem?.cancel()
+        finishRecordingWorkItem = nil
         onRecordingChanged?(false)
         updateTitle()
 

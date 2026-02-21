@@ -611,11 +611,14 @@ struct cmuxApp: App {
     }
 
     private func decodeShortcut(from data: Data, fallback: StoredShortcut) -> StoredShortcut {
-        guard !data.isEmpty,
-              let shortcut = try? JSONDecoder().decode(StoredShortcut.self, from: data) else {
-            return fallback
+        guard !data.isEmpty else { return fallback }
+        if let sequence = try? JSONDecoder().decode(StoredShortcutSequence.self, from: data) {
+            return sequence.primaryShortcut
         }
-        return shortcut
+        if let shortcut = try? JSONDecoder().decode(StoredShortcut.self, from: data) {
+            return shortcut
+        }
+        return fallback
     }
 
     private func notificationMenuItemTitle(for notification: TerminalNotification) -> String {
@@ -2767,7 +2770,7 @@ struct SettingsView: View {
                     }
                     .id(shortcutResetToken)
 
-                    Text("Click a shortcut value to record a new shortcut.")
+                    Text("Click a shortcut value to record a new shortcut sequence (up to 3 chords).")
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .padding(.leading, 2)
@@ -3054,22 +3057,22 @@ private struct SettingsCardNote: View {
 
 private struct ShortcutSettingRow: View {
     let action: KeyboardShortcutSettings.Action
-    @State private var shortcut: StoredShortcut
+    @State private var sequence: StoredShortcutSequence
 
     init(action: KeyboardShortcutSettings.Action) {
         self.action = action
-        _shortcut = State(initialValue: KeyboardShortcutSettings.shortcut(for: action))
+        _sequence = State(initialValue: KeyboardShortcutSettings.sequence(for: action))
     }
 
     var body: some View {
-        KeyboardShortcutRecorder(label: action.label, shortcut: $shortcut)
-            .onChange(of: shortcut) { newValue in
-                KeyboardShortcutSettings.setShortcut(newValue, for: action)
+        KeyboardShortcutRecorder(label: action.label, sequence: $sequence)
+            .onChange(of: sequence) { newValue in
+                KeyboardShortcutSettings.setSequence(newValue, for: action)
             }
             .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
-                let latest = KeyboardShortcutSettings.shortcut(for: action)
-                if latest != shortcut {
-                    shortcut = latest
+                let latest = KeyboardShortcutSettings.sequence(for: action)
+                if latest != sequence {
+                    sequence = latest
                 }
             }
     }
