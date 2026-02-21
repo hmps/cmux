@@ -109,6 +109,12 @@ enum BrowserZoomShortcutAction: Equatable {
     case reset
 }
 
+private enum MultiChordMatchResult {
+    case none
+    case consumed
+    case trigger(KeyboardShortcutSettings.Action)
+}
+
 func browserZoomShortcutAction(
     flags: NSEvent.ModifierFlags,
     chars: String,
@@ -208,6 +214,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var browserOmnibarRepeatDelta: Int = 0
     private var browserAddressBarFocusObserver: NSObjectProtocol?
     private var browserAddressBarBlurObserver: NSObjectProtocol?
+    private var pendingShortcutSequenceAction: KeyboardShortcutSettings.Action?
+    private var pendingShortcutSequenceStrokeIndex: Int = 0
+    private var pendingShortcutSequenceTimeoutWorkItem: DispatchWorkItem?
     private let updateController = UpdateController()
     private lazy var titlebarAccessoryController = UpdateTitlebarAccessoryController(viewModel: updateViewModel)
     private let windowDecorationsController = WindowDecorationsController()
@@ -1763,6 +1772,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return false
         }
 
+        switch handleMultiChordShortcut(event: event) {
+        case .none:
+            break
+        case .consumed:
+            return true
+        case .trigger(let action):
+            return executeMultiChordAction(action, event: event)
+        }
+
         // Primary UI shortcuts
         if matchShortcut(event: event, shortcut: KeyboardShortcutSettings.shortcut(for: .toggleSidebar)) {
             sidebarState?.toggle()
@@ -2026,6 +2044,157 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
 
         return false
+    }
+
+    private func handleMultiChordShortcut(event: NSEvent) -> MultiChordMatchResult {
+        if let pendingAction = pendingShortcutSequenceAction {
+            let sequence = KeyboardShortcutSettings.sequence(for: pendingAction)
+            guard pendingShortcutSequenceStrokeIndex < sequence.strokes.count else {
+                clearPendingShortcutSequence()
+                return .none
+            }
+
+            let expected = sequence.strokes[pendingShortcutSequenceStrokeIndex]
+            if matchShortcutStroke(event: event, shortcut: expected) {
+                pendingShortcutSequenceStrokeIndex += 1
+                if pendingShortcutSequenceStrokeIndex >= sequence.strokes.count {
+                    clearPendingShortcutSequence()
+                    return .trigger(pendingAction)
+                }
+                schedulePendingShortcutSequenceTimeout()
+                return .consumed
+            }
+
+            clearPendingShortcutSequence()
+            return .none
+        }
+
+        for action in KeyboardShortcutSettings.Action.allCases {
+            let sequence = KeyboardShortcutSettings.sequence(for: action)
+            guard sequence.strokes.count > 1,
+                  let first = sequence.strokes.first,
+                  matchShortcutStroke(event: event, shortcut: first) else {
+                continue
+            }
+
+            pendingShortcutSequenceAction = action
+            pendingShortcutSequenceStrokeIndex = 1
+            schedulePendingShortcutSequenceTimeout()
+            return .consumed
+        }
+
+        return .none
+    }
+
+    private func schedulePendingShortcutSequenceTimeout() {
+        pendingShortcutSequenceTimeoutWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.clearPendingShortcutSequence()
+        }
+        pendingShortcutSequenceTimeoutWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: workItem)
+    }
+
+    private func clearPendingShortcutSequence() {
+        pendingShortcutSequenceAction = nil
+        pendingShortcutSequenceStrokeIndex = 0
+        pendingShortcutSequenceTimeoutWorkItem?.cancel()
+        pendingShortcutSequenceTimeoutWorkItem = nil
+    }
+
+    private func executeMultiChordAction(_ action: KeyboardShortcutSettings.Action, event: NSEvent) -> Bool {
+        switch action {
+        case .toggleSidebar:
+            sidebarState?.toggle()
+            return true
+        case .newTab:
+            if tabManager == nil || mainWindowContexts.isEmpty {
+                openNewMainWindow(nil)
+            } else {
+                tabManager?.addTab()
+            }
+            return true
+        case .newWindow:
+            openNewMainWindow(nil)
+            return true
+        case .showNotifications:
+            toggleNotificationsPopover(animated: false, anchorView: fullscreenControlsViewModel?.notificationsAnchorView)
+            return true
+        case .jumpToUnread:
+#if DEBUG
+            if ProcessInfo.processInfo.environment["CMUX_UI_TEST_JUMP_UNREAD_SETUP"] == "1" {
+                writeJumpUnreadTestData(["jumpUnreadShortcutHandled": "1"])
+            }
+#endif
+            jumpToLatestUnread()
+            return true
+        case .triggerFlash:
+            tabManager?.triggerFocusFlash()
+            return true
+        case .nextSurface:
+            tabManager?.selectNextSurface()
+            return true
+        case .prevSurface:
+            tabManager?.selectPreviousSurface()
+            return true
+        case .nextSidebarTab:
+            tabManager?.selectNextTab()
+            return true
+        case .prevSidebarTab:
+            tabManager?.selectPreviousTab()
+            return true
+        case .newSurface:
+            tabManager?.newSurface()
+            return true
+        case .focusLeft:
+            tabManager?.movePaneFocus(direction: .left)
+            return true
+        case .focusRight:
+            tabManager?.movePaneFocus(direction: .right)
+            return true
+        case .focusUp:
+            tabManager?.movePaneFocus(direction: .up)
+            return true
+        case .focusDown:
+            tabManager?.movePaneFocus(direction: .down)
+            return true
+        case .splitRight:
+            _ = performSplitShortcut(direction: .right)
+            return true
+        case .splitDown:
+            _ = performSplitShortcut(direction: .down)
+            return true
+        case .splitBrowserRight:
+            _ = performBrowserSplitShortcut(direction: .right)
+            return true
+        case .splitBrowserDown:
+            _ = performBrowserSplitShortcut(direction: .down)
+            return true
+        case .openBrowser:
+            if let panelId = tabManager?.openBrowser(insertAtEnd: true) {
+                focusBrowserAddressBar(panelId: panelId)
+            }
+            return true
+        case .toggleBrowserDeveloperTools:
+            let didHandle = tabManager?.toggleDeveloperToolsFocusedBrowser() ?? false
+            if !didHandle { NSSound.beep() }
+            return true
+        case .showBrowserJavaScriptConsole:
+            let didHandle = tabManager?.showJavaScriptConsoleFocusedBrowser() ?? false
+            if !didHandle { NSSound.beep() }
+            return true
+        }
+    }
+
+    private func matchShortcutStroke(event: NSEvent, shortcut: StoredShortcut) -> Bool {
+        switch shortcut.key {
+        case "←": return matchArrowShortcut(event: event, shortcut: shortcut, keyCode: 123)
+        case "→": return matchArrowShortcut(event: event, shortcut: shortcut, keyCode: 124)
+        case "↑": return matchArrowShortcut(event: event, shortcut: shortcut, keyCode: 126)
+        case "↓": return matchArrowShortcut(event: event, shortcut: shortcut, keyCode: 125)
+        case "\t": return matchTabShortcut(event: event, shortcut: shortcut)
+        default: return matchShortcut(event: event, shortcut: shortcut)
+        }
     }
 
     @discardableResult
